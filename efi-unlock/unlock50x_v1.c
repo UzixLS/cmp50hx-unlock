@@ -297,6 +297,7 @@ u40x_entry(EFI_HANDLE ImageHandle_, EFI_SYSTEM_TABLE *SystemTable_)
 #define REG_PFB_MMU_WPR2_LO     0x001FA824UL
 #define REG_PFB_MMU_WPR2_HI     0x001FA828UL
 #define REG_PCIE_LINK_CTRL      0x0008C000UL
+#define XVE_LTSSM_OVR           0x0008872cu
 #define REG_GFW_BOOT_OK         0x00118234UL   /* 0xff == GFW booted */
 
 #define VAL_PLM_OPEN            0xFFFFFFFFUL
@@ -683,44 +684,100 @@ mmio_read32(UINTN offset)
     volatile UINT32 *p = (volatile UINT32 *)(UINTN)(gBar0Base + offset);
     return *p;
 }
-/* ---- v35: runtime VBIOS dump (branch-A prep) ---- */
 #ifdef VBIOS_DUMP
-static void u40x_vbios_dump(void) {
-    /* v65: fs via LoadedImage->DeviceHandle (LocateHandleBuffer hangs on this
-     * board — same as u40x_open_log); read via gBar0Base AFTER BAR enable.
-     * NVIDIA PROM/vBIOS window: try BAR0+0x11000 (legacy), verify 55aa. */
+static BOOLEAN u40x_rom_header_valid(const UINT8 *rom, UINTN size)
+{
+    if (!rom || size < 512 || rom[0] != 0x55 || rom[1] != 0xaa)
+        return FALSE;
+    UINTN pcir = rom[0x18] | ((UINTN)rom[0x19] << 8);
+    if (pcir < 0x1a || pcir > size - 0x18 || CompareMem(rom + pcir, "PCIR", 4))
+        return FALSE;
+    UINTN firstSize = (rom[pcir + 0x10] | ((UINTN)rom[pcir + 0x11] << 8)) * 512;
+    return firstSize >= pcir + 0x18 && firstSize <= size;
+}
+
+static void u40x_vbios_dump(UINTN gpuSegment)
+{
     EFI_LOADED_IMAGE_PROTOCOL *li = NULL;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
-    EFI_FILE_PROTOCOL *root = NULL, *f = NULL;
+    EFI_FILE_PROTOCOL *root = NULL, *f = NULL, *old = NULL;
+    EFI_FILE_INFO *info = NULL;
+    union {
+        EFI_FILE_INFO header;
+        UINT8 bytes[sizeof(EFI_FILE_INFO) + sizeof(L"50hx_vbios.bin")];
+    } destination;
+    EFI_HANDLE *handles = NULL;
+    UINTN count = 0, size = 0, wrote;
+    VOID *rom = NULL;
     EFI_STATUS st;
-    UINT32 base;
-    static UINT8 rom[0x100000] __attribute__((aligned(16)));
-    UINTN wrote = sizeof(rom), i;
     if (!BS || !g_IH) return;
+    st = LibLocateHandle(ByProtocol, &gEfiPciIoProtocolGuid, NULL, &count, &handles);
+    if (EFI_ERROR(st)) {
+        Print(L"[vbios] PCI I/O handles unavailable (%r)\n", st);
+        return;
+    }
+    for (UINTN i = 0; i < count; ++i) {
+        EFI_PCI_IO_PROTOCOL *io = NULL;
+        UINTN segment, bus, dev, fn;
+        st = uefi_call_wrapper(BS->HandleProtocol, 3, handles[i], &gEfiPciIoProtocolGuid, (void **)&io);
+        if (EFI_ERROR(st) || !io || !io->GetLocation) continue;
+        st = uefi_call_wrapper(io->GetLocation, 5, io, &segment, &bus, &dev, &fn);
+        if (!EFI_ERROR(st) && segment == gpuSegment && bus == gBus && dev == gDev && fn == gFn) {
+            rom = io->RomImage;
+            size = (UINTN)io->RomSize;
+            break;
+        }
+    }
+    if (handles) FreePool(handles);
+    if (!u40x_rom_header_valid(rom, size)) {
+        Print(L"[vbios] firmware supplied no valid PCI option ROM for this GPU\n");
+        return;
+    }
     st = uefi_call_wrapper(BS->HandleProtocol, 3, g_IH, &u40x_li_guid, (void**)&li);
     if (EFI_ERROR(st) || !li || !li->DeviceHandle) return;
     st = uefi_call_wrapper(BS->HandleProtocol, 3, li->DeviceHandle, &u40x_fs_guid, (void**)&fs);
     if (EFI_ERROR(st) || !fs) return;
     st = uefi_call_wrapper(fs->OpenVolume, 2, fs, &root);
     if (EFI_ERROR(st) || !root) return;
-    uefi_call_wrapper(root->Open, 5, root, &f, L"\\50hx_vbios.bin",
-               EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
-    if (f) { uefi_call_wrapper(f->Delete, 1, f); f = NULL; }
-    st = uefi_call_wrapper(root->Open, 5, root, &f, L"\\50hx_vbios.bin",
-                    EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ |
-                    EFI_FILE_MODE_WRITE, 0);
-    if (EFI_ERROR(st) || !f) { Print(L"[vbios] open fail %r\n", st); uefi_call_wrapper(root->Close, 1, root); return; }
-    base = gBar0Base ? gBar0Base : 0xF6000000U;
-    Print(L"[vbios] dump 1MB from BAR0+0x11000 (bar=0x%x)...\n", base);
-    for (i = 0; i < sizeof(rom); i += 4)
-        *(UINT32*)(rom + i) = mmio_read32((base + 0x11000U + (UINT32)i) & 0xFFFFFFFFU);
-    Print(L"[vbios] head=%02x%02x%02x%02x (55aa=PCI-ROM ok)\n",
-          rom[0], rom[1], rom[2], rom[3]);
-    uefi_call_wrapper(f->Write, 3, f, &wrote, rom);
-    uefi_call_wrapper(f->Flush, 1, f);
-    uefi_call_wrapper(f->Close, 1, f);
-    Print(L"[vbios] dump 1MB OK -> \\50hx_vbios.bin\n");
+    /* Stage the complete image before replacing a previous capture. */
+    st = uefi_call_wrapper(root->Open, 5, root, &f, L"\\50hx_vbios.tmp",
+                           EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    if (EFI_ERROR(st)) goto done;
+    info = LibFileInfo(f);
+    if (!info) { st = EFI_DEVICE_ERROR; goto done; }
+    if (info->FileSize > size) {
+        info->FileSize = size;
+        st = uefi_call_wrapper(f->SetInfo, 4, f, &GenericFileInfo, (UINTN)info->Size, info);
+        if (EFI_ERROR(st)) goto done;
+    }
+    wrote = size;
+    st = uefi_call_wrapper(f->Write, 3, f, &wrote, rom);
+    if (!EFI_ERROR(st) && wrote != size) st = EFI_DEVICE_ERROR;
+    if (EFI_ERROR(st)) goto done;
+    st = uefi_call_wrapper(f->Flush, 1, f);
+    if (EFI_ERROR(st)) goto done;
+    st = uefi_call_wrapper(root->Open, 5, root, &old, L"\\50hx_vbios.bin",
+                           EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    if (st == EFI_SUCCESS) st = uefi_call_wrapper(old->Delete, 1, old);
+    if (st != EFI_SUCCESS && st != EFI_NOT_FOUND) goto done;
+    CopyMem(destination.bytes, info, SIZE_OF_EFI_FILE_INFO);
+    destination.header.Size = SIZE_OF_EFI_FILE_INFO + sizeof(L"50hx_vbios.bin");
+    destination.header.FileSize = size;
+    CopyMem(destination.bytes + SIZE_OF_EFI_FILE_INFO, L"50hx_vbios.bin", sizeof(L"50hx_vbios.bin"));
+    st = uefi_call_wrapper(f->SetInfo, 4, f, &GenericFileInfo,
+                           (UINTN)destination.header.Size, &destination.header);
+    if (!EFI_ERROR(st)) st = uefi_call_wrapper(f->Flush, 1, f);
+done:
+    if (info) FreePool(info);
+    if (f) {
+        EFI_STATUS closeStatus = uefi_call_wrapper(f->Close, 1, f);
+        if (st == EFI_SUCCESS) st = closeStatus;
+    }
     uefi_call_wrapper(root->Close, 1, root);
+    if (st == EFI_SUCCESS)
+        Print(L"[vbios] saved %lu bytes from the firmware PCI option ROM -> \\50hx_vbios.bin\n", (UINT64)size);
+    else
+        Print(L"[vbios] PCI option ROM file operation failed (%r)\n", st);
 }
 #endif
 
@@ -4206,7 +4263,6 @@ do_flr(void)
 #define XVE_PRIV_MISC_1      0x0008841cu
 #define XVE_VSEC_DEVICE      0x0008860cu
 #define XVE_VSEC_HIERARCHY   0x00088610u
-#define XVE_LTSSM_OVR        0x0008872cu
 #define XVE_D0               0x00088fe8u
 #define XVE_D4               0x00088fecu
 #define XVE_D8               0x00088ff0u
@@ -6730,6 +6786,664 @@ static EFI_STATUS u40x_build_radix(UINT64 dataPhys, UINT64 dataSize,
     return EFI_SUCCESS;
 }
 
+/* ==== PCIe Gen2 link training ==== */
+#define PCIE_LINK_CAP       0x0c
+#define PCIE_LINK_CTL       0x10
+#define PCIE_LINK_STA       0x12
+#define PCIE_LINK_CAP2      0x2c
+#define PCIE_LINK_CTL2      0x30
+#define PCIE_LINK_TRAINING  0x0800u
+#define PCIE_RETRAIN_LINK   0x0020u
+#define PCIE_LINK_ACTIVE    0x2000u
+#define PCIE_DLL_ACTIVE_REPORTING (1u << 20)
+#define PCIE_LINK_DISABLE   0x0010u
+#define PCIE_GEN2_DEEMPH_3_5DB 0x0040u  /* Link Control 2, not Link Control */
+#define PCIE_GEN1_X4        0x0041u
+#define PCIE_SLOT_CLOCK     0x1000u  /* Link Status */
+#define PCIE_COMMON_CLOCK   0x0040u  /* Link Control */
+#define PCIE_CLOCK_PM_CAP   (1u << 18) /* Link Capabilities */
+#define PCIE_CLOCK_PM_EN    0x0100u  /* Link Control */
+
+#include "pcie_gen2_diag.h"
+#include "pcie_gen2_aer.h"
+
+/* LT is meaningful on the downstream port. Avoid endpoint reads during
+ * training and require agreement on a valid speed and width. */
+static UINT32 pcie_sample_link(UINTN rd, UINTN rf, UINT32 gpuCap, UINT32 portCap,
+                               BOOLEAN requireActive, UINT32 *port, UINT32 *gpu)
+{
+    UINT32 speed, width;
+    *gpu = 0xffff;
+    *port = u40x_pci_r16(0, rd, rf, portCap + PCIE_LINK_STA);
+    if (*port == 0xffff || (*port & PCIE_LINK_TRAINING) ||
+        (requireActive && !(*port & PCIE_LINK_ACTIVE)))
+        return 0;
+    *gpu = u40x_pci_r16(gBus, gDev, gFn, gpuCap + PCIE_LINK_STA);
+    if (*gpu == 0xffff || ((*gpu ^ *port) & 0x3ff))
+        return 0;
+    speed = *port & 0xf;
+    width = (*port >> 4) & 0x3f;
+    if (!speed || speed > 7 || !width || width > 32 ||
+        (width != 12 && (width & (width - 1))))
+        return 0;
+    return *port & 0x3ff;
+}
+
+/* Keep polling data in memory. Console and file I/O during sampling can
+ * stretch a short transition beyond the next observation. */
+struct pcie_poll_history {
+    UINT32 samples, firstPort, firstGpu, peakPort, peakGpu;
+    UINT32 portMissing, training, inactive, gpuMissing, mismatch, matches;
+};
+
+static UINT32 pcie_peak_status(UINT32 peak, UINT32 status)
+{
+    UINT32 speed = status & 0xf, width = (status >> 4) & 0x3f;
+    if (!speed || speed > 7 || !width || width > 32 ||
+        (width != 12 && (width & (width - 1))))
+        return peak;
+    if (speed > (peak & 0xf) || (speed == (peak & 0xf) && width > ((peak >> 4) & 0x3f)))
+        return status;
+    return peak;
+}
+
+static void pcie_note_sample(struct pcie_poll_history *h, UINT32 port, UINT32 gpu,
+                             BOOLEAN requireActive, UINT32 mode)
+{
+    if (!h->samples) {
+        h->firstPort = port;
+        h->firstGpu = gpu;
+    }
+    ++h->samples;
+    if (port == 0xffff) {
+        ++h->portMissing;
+        return;
+    }
+    if (port & PCIE_LINK_TRAINING)
+        ++h->training;
+    if (requireActive && !(port & PCIE_LINK_ACTIVE))
+        ++h->inactive;
+    if ((port & PCIE_LINK_TRAINING) || (requireActive && !(port & PCIE_LINK_ACTIVE)))
+        return; /* The sampler deliberately skipped the endpoint. */
+    h->peakPort = pcie_peak_status(h->peakPort, port);
+    if (gpu == 0xffff) {
+        ++h->gpuMissing;
+        return;
+    }
+    h->peakGpu = pcie_peak_status(h->peakGpu, gpu);
+    if ((gpu ^ port) & 0x3ff)
+        ++h->mismatch;
+    else if (mode)
+        ++h->matches;
+}
+
+/* Require 100 ms of consecutive matching samples for a trained result.
+ * Stall times below express requested delays, excluding config access time. */
+static UINT32 pcie_poll_link(UINTN rd, UINTN rf, UINT32 gpuCap, UINT32 portCap,
+                             UINT32 minSpeed, UINT32 minWidth, BOOLEAN exact)
+{
+    UINT32 gpu = 0xffff, port = 0xffff, mode = 0;
+    UINT32 elapsed = 0, since = 0, previous = 0, bestHold = 0;
+    UINT32 hold = exact || minSpeed >= 2 ? 100000 : 0;
+    struct pcie_poll_history h = {0};
+    UINT32 caps = u40x_pci_rbdf(0, rd, rf, portCap + PCIE_LINK_CAP, 2);
+    BOOLEAN requireActive = (caps & PCIE_DLL_ACTIVE_REPORTING) != 0;
+    if (caps == 0xffffffffu) {
+        Print(L"[gen2] port capability unavailable during link poll\n");
+        return 0;
+    }
+    for (;;) {
+        UINT32 delay;
+        mode = pcie_sample_link(rd, rf, gpuCap, portCap, requireActive, &port, &gpu);
+        pcie_note_sample(&h, port, gpu, requireActive, mode);
+        BOOLEAN target = exact ? (mode == ((minWidth << 4) | minSpeed)) :
+                                 ((mode & 0xf) >= minSpeed && (mode >> 4) >= minWidth);
+        if (target) {
+            if (mode != previous)
+                since = elapsed;
+            if (elapsed - since > bestHold)
+                bestHold = elapsed - since;
+            if (elapsed - since >= hold)
+                break;
+            if (elapsed >= 2000000 + hold) {
+                mode = 0; /* Link changed again during the final hold. */
+                break;
+            }
+        } else if (elapsed >= 2000000) {
+            if (exact)
+                mode = 0;
+            break;
+        }
+        previous = mode;
+        delay = 10000;
+        if (hold && elapsed < 4000)
+            delay = 250;
+        else if (hold && elapsed < 20000)
+            delay = 1000;
+        if (EFI_ERROR(uefi_call_wrapper(BS->Stall, 1, delay))) {
+            Print(L"[gen2] link poll Stall failed\n");
+            mode = 0;
+            break;
+        }
+        elapsed += delay;
+    }
+    if (hold || h.samples > 1 || !mode) {
+        Print(L"[gen2] poll target=Gen%d x%d samples=%d stall_us=%d longest_target_us=%d\n",
+              minSpeed, minWidth, h.samples, elapsed, bestHold);
+        Print(L"[gen2] LNKSTA port/GPU first=%04x/%04x last=%04x/%04x peak=%04x/%04x\n",
+              h.firstPort, h.firstGpu, port, gpu, h.peakPort, h.peakGpu);
+        Print(L"[gen2] samples LT=%d DLLdown=%d portFFFF=%d gpuFFFF=%d disagree=%d match=%d\n",
+              h.training, h.inactive, h.portMissing, h.gpuMissing, h.mismatch, h.matches);
+    }
+    return mode;
+}
+
+static UINT32 pcie_wait_link(UINTN rd, UINTN rf, UINT32 gpuCap, UINT32 portCap,
+                             UINT32 minSpeed, UINT32 minWidth)
+{
+    return pcie_poll_link(rd, rf, gpuCap, portCap, minSpeed, minWidth, FALSE);
+}
+
+static UINT32 pcie_wait_gen1_x4(UINTN rd, UINTN rf, UINT32 gpuCap, UINT32 portCap)
+{
+    return pcie_poll_link(rd, rf, gpuCap, portCap, 1, 4, TRUE);
+}
+
+/* The poll summary may involve slow EFI file I/O. Take a fresh pair of
+ * status samples after a successful hold before acting on that result. */
+static UINT32 pcie_confirm_mode(UINTN rd, UINTN rf, UINT32 gpuCap, UINT32 portCap, UINT32 held)
+{
+    UINT32 port, gpu, mode, caps;
+    if ((held & 0xf) < 2)
+        return held;
+    caps = u40x_pci_rbdf(0, rd, rf, portCap + PCIE_LINK_CAP, 2);
+    if (caps == 0xffffffffu)
+        return 0;
+    mode = pcie_sample_link(rd, rf, gpuCap, portCap, (caps & PCIE_DLL_ACTIVE_REPORTING) != 0,
+                            &port, &gpu);
+    /* A different fast mode has not passed its own hold. */
+    return mode == held || (mode & 0xf) < 2 ? mode : 0;
+}
+
+static UINT32 pcie_handoff_check(UINTN rd, UINTN rf, UINT32 gpuCap, UINT32 portCap,
+                                 PCIE_AER_CAPTURE *aer, UINT32 width, UINT32 mode)
+{
+    if ((mode & 0xf) >= 2 && (mode >> 4) >= width) {
+        pcie_diag_snapshot(L"handoff check", rd, rf, gpuCap, portCap);
+        pcie_aer_snapshot(aer, rd, rf, portCap, L"handoff check");
+        mode = pcie_wait_link(rd, rf, gpuCap, portCap, 2, width);
+        mode = pcie_confirm_mode(rd, rf, gpuCap, portCap, mode);
+        if ((mode & 0xf) < 2 || (mode >> 4) < width)
+            Print(L"[gen2] Gen2 did not hold until handoff check: mode=0x%03x\n", mode);
+    }
+    return mode;
+}
+
+static BOOLEAN pcie_request_retrain(UINTN rd, UINTN rf, UINT32 portCap)
+{
+    /* Training may have restarted since the previous sample or log flush.
+     * Check LT at the point where the downstream port consumes RL. */
+    UINT32 sta;
+    for (UINT32 poll = 0; ; ++poll) {
+        sta = u40x_pci_r16(0, rd, rf, portCap + PCIE_LINK_STA);
+        if (sta != 0xffff && !(sta & PCIE_LINK_TRAINING))
+            break;
+        if (sta == 0xffff || poll == 200 ||
+            EFI_ERROR(uefi_call_wrapper(BS->Stall, 1, 1000))) {
+            Print(L"[gen2] port not ready for retrain: LNKSTA=%04x\n", sta);
+            return FALSE;
+        }
+    }
+    UINT32 control = u40x_pci_r16(0, rd, rf, portCap + PCIE_LINK_CTL);
+    if (control == 0xffff || (control & PCIE_LINK_DISABLE) ||
+        u40x_pci_w16(0, rd, rf, portCap + PCIE_LINK_CTL,
+                     (UINT16)(control | PCIE_RETRAIN_LINK)) == 0xffff) {
+        Print(L"[gen2] port unavailable or disabled at retrain request\n");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Use the Supported Link Speeds Vector if implemented. Older capabilities
+ * only define Max Link Speed. CF8 cannot address beyond config byte 255. */
+static EFI_STATUS pcie_gen2_support(UINTN bus, UINTN dev, UINTN fn, UINT32 cap,
+                                    UINT32 version, const CHAR16 *stage, UINT32 retries)
+{
+    UINT32 poll;
+    for (poll = 0; ; ++poll) {
+        UINT32 caps, caps2 = 0;
+        EFI_STATUS status;
+        if (poll)
+            uefi_call_wrapper(BS->Stall, 1, 100000);
+        caps = u40x_pci_rbdf(bus, dev, fn, cap + PCIE_LINK_CAP, 2);
+        if (version >= 2)
+            caps2 = u40x_pci_rbdf(bus, dev, fn, cap + PCIE_LINK_CAP2, 2);
+        if (caps == 0xffffffffu || caps2 == 0xffffffffu)
+            status = EFI_DEVICE_ERROR;
+        else if (caps2 & 0xfe)
+            status = (caps2 & (1u << 2)) ? EFI_SUCCESS : EFI_UNSUPPORTED;
+        else
+            status = ((caps & 0xf) >= 2 && (caps & 0xf) <= 7) ? EFI_SUCCESS : EFI_UNSUPPORTED;
+        if (!poll || status == EFI_SUCCESS || poll == retries)
+            Print(L"[gen2] %s %02x:%02x.%x +%dms LNKCAP=0x%08x LNKCAP2=0x%08x\n",
+                  stage, (UINT32)bus, (UINT32)dev, (UINT32)fn, poll * 100, caps, caps2);
+        if (status == EFI_SUCCESS || poll == retries)
+            return status;
+    }
+}
+
+struct pcie_b660_trial {
+    UINTN rd, rf;
+    UINT32 gpuCap, portCap;
+    UINT32 gpuCtl, portCtl, portCtl2;  /* At entry to the board-specific retries. */
+    UINT32 ctl2Touched;
+    BOOLEAN gpuClockTouched, portClockTouched, gpuClockPmOff, targetNeedsRetrain;
+    PCIE_AER_CAPTURE *aer;
+};
+
+static BOOLEAN pcie_b660_target(struct pcie_b660_trial *t, UINT32 mask, UINT32 bits)
+{
+    UINT32 reg = t->portCap + PCIE_LINK_CTL2;
+    UINT32 ctl = u40x_pci_r16(0, t->rd, t->rf, reg);
+    if (ctl == 0xffff) {
+        Print(L"[gen2] port LNKCTL2 unreadable (mask=%04x requested=%04x)\n", mask, bits);
+        return FALSE;
+    }
+    if ((ctl & mask) != bits) {
+        UINT32 changed = (ctl ^ bits) & mask;
+        if (changed & 0xf) {
+            t->ctl2Touched |= 0xf; /* TLS is one four-bit field. */
+            t->targetNeedsRetrain = TRUE;
+        }
+        t->ctl2Touched |= changed & PCIE_GEN2_DEEMPH_3_5DB;
+        ctl = u40x_pci_w16(0, t->rd, t->rf, reg, (UINT16)((ctl & ~mask) | bits));
+    }
+    if (ctl == 0xffff || (ctl & mask) != bits) {
+        Print(L"[gen2] port LNKCTL2 write unverified: mask=%04x requested=%04x read=%04x\n",
+              mask, bits, ctl);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN pcie_b660_set_clock(UINTN bus, UINTN dev, UINTN fn, UINT32 cap,
+                                   UINT32 mask, UINT32 value)
+{
+    UINT32 ctl = u40x_pci_r16(bus, dev, fn, cap + PCIE_LINK_CTL);
+    if (ctl != 0xffff && !(ctl & (PCIE_LINK_DISABLE | PCIE_RETRAIN_LINK)) &&
+        (ctl & mask) != value)
+        ctl = u40x_pci_w16(bus, dev, fn, cap + PCIE_LINK_CTL,
+                           (UINT16)((ctl & ~mask) | value));
+    if (ctl == 0xffff || (ctl & (PCIE_LINK_DISABLE | PCIE_RETRAIN_LINK)) ||
+        (ctl & mask) != value) {
+        Print(L"[gen2] %02x:%02x.%x clock mask=%04x want=%04x unverified: LNKCTL=%04x\n",
+              (UINT32)bus, (UINT32)dev, (UINT32)fn, mask, value, ctl);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN pcie_b660_clocks_match(const struct pcie_b660_trial *t, BOOLEAN shared)
+{
+    UINT32 port = u40x_pci_r16(0, t->rd, t->rf, t->portCap + PCIE_LINK_CTL);
+    UINT32 gpu;
+    if (port == 0xffff || (port & (PCIE_LINK_DISABLE | PCIE_RETRAIN_LINK)) ||
+        !pcie_diag_endpoint_ready(&(struct pcie_diag_port){t->rd, t->rf, t->portCap,
+                                                           PCIE_DLL_ACTIVE_REPORTING}))
+        return FALSE;
+    gpu = u40x_pci_r16(gBus, gDev, gFn, t->gpuCap + PCIE_LINK_CTL);
+    return gpu != 0xffff &&
+           (!t->gpuClockPmOff || !(gpu & PCIE_CLOCK_PM_EN)) &&
+           (gpu & PCIE_COMMON_CLOCK) == (shared ? PCIE_COMMON_CLOCK : t->gpuCtl & PCIE_COMMON_CLOCK) &&
+           (port & PCIE_COMMON_CLOCK) == (shared ? PCIE_COMMON_CLOCK : t->portCtl & PCIE_COMMON_CLOCK);
+}
+
+/* Only a directly attached single-function endpoint may use the clock and TLS
+ * experiments. Leave the established SD-only path available for other layouts. */
+static BOOLEAN pcie_b660_single_function(const struct pcie_b660_trial *t)
+{
+    UINT32 buses = u40x_pci_rbdf(0, t->rd, t->rf, 0x18, 2);
+    UINT32 header = u40x_pci_rbdf(gBus, gDev, gFn, 0x0c, 2);
+    if (buses == 0xffffffffu || ((buses >> 8) & 0xff) != gBus ||
+        header == 0xffffffffu || gDev || gFn || ((header >> 16) & 0x7f))
+        return FALSE;
+    if (header & (1u << 23)) {
+        for (UINTN fn = 1; fn < 8; ++fn) {
+            if ((u40x_pci_rbdf(gBus, gDev, fn, 0, 2) & 0xffff) != 0xffff)
+                return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static UINT32 pcie_b660_retrain(struct pcie_b660_trial *t, BOOLEAN gen1, BOOLEAN shared)
+{
+    UINT32 mode;
+    if (!pcie_wait_link(t->rd, t->rf, t->gpuCap, t->portCap, 1, 1) ||
+        !pcie_b660_clocks_match(t, shared) || !pcie_request_retrain(t->rd, t->rf, t->portCap))
+        return 0;
+    if (gen1)
+        return pcie_wait_gen1_x4(t->rd, t->rf, t->gpuCap, t->portCap);
+    mode = pcie_wait_link(t->rd, t->rf, t->gpuCap, t->portCap, 2, 4);
+    if (mode)
+        t->targetNeedsRetrain = FALSE;
+    return mode;
+}
+
+/* Recheck the live mode after the AER and poll summaries have been flushed.
+ * A link that fell back while EFI wrote the log can use the next profile. */
+static UINT32 pcie_b660_result(struct pcie_b660_trial *t, UINT32 mode, BOOLEAN shared,
+                               UINT32 level, const CHAR16 *stage)
+{
+    UINT32 target;
+    pcie_aer_snapshot(t->aer, t->rd, t->rf, t->portCap, stage);
+    if (mode != 0x42)
+        return mode;
+    mode = pcie_handoff_check(t->rd, t->rf, t->gpuCap, t->portCap, t->aer, 4, mode);
+    if (mode != 0x42)
+        return mode;
+    target = u40x_pci_r16(0, t->rd, t->rf, t->portCap + PCIE_LINK_CTL2);
+    if (target == 0xffff || (target & (PCIE_GEN2_DEEMPH_3_5DB | 0xf)) != (level | 2) ||
+        !pcie_b660_clocks_match(t, shared))
+        return 0;
+    return mode;
+}
+
+static UINT32 pcie_b660_profiles(struct pcie_b660_trial *t, BOOLEAN shared, BOOLEAN single)
+{
+    const CHAR16 *clock = shared ? L"common" : L"firmware";
+    UINT32 mode = PCIE_GEN1_X4;
+    for (UINT32 pass = 0; pass < 2; ++pass) {
+        UINT32 level = (t->portCtl2 & PCIE_GEN2_DEEMPH_3_5DB) ^
+                       (pass ? PCIE_GEN2_DEEMPH_3_5DB : 0);
+        UINT32 sd = !!level;
+        /* The initial retrain already ran once at the firmware settings. */
+        UINT32 first = (!pass && !shared && !t->gpuClockPmOff) ? 2 : 1;
+        for (UINT32 attempt = first; attempt <= (single ? 2u : 1u); ++attempt) {
+            if (!pcie_b660_target(t, PCIE_GEN2_DEEMPH_3_5DB | 0xf, level | 2))
+                return 0;
+            Print(L"[gen2] trial clock=%s CLKPM=%s SD=%d TLS=2 root attempt=%d\n",
+                  clock, t->gpuClockPmOff ? L"off" : L"firmware", sd, attempt);
+            mode = pcie_b660_retrain(t, FALSE, shared);
+            mode = pcie_b660_result(t, mode, shared, level, L"direct");
+            if (mode != PCIE_GEN1_X4)
+                return mode;
+        }
+        if (single && !t->gpuClockPmOff) {
+            Print(L"[gen2] trial clock=%s SD=%d staged TLS=1 -> 2\n", clock, sd);
+            if (!pcie_b660_target(t, 0xf, 1)) {
+                /* A hardwired target may have ignored the write. Verify that
+                 * the original target is back before testing the next level. */
+                Print(L"[gen2] port did not accept TLS=1\n");
+                if (!pcie_b660_target(t, 0xf, 2))
+                    return 0;
+            } else {
+                mode = pcie_b660_retrain(t, TRUE, shared);
+                if (!pcie_b660_target(t, 0xf, 2))
+                    return 0;
+                if (mode != PCIE_GEN1_X4) {
+                    Print(L"[gen2] staged Gen1 x4 baseline unavailable\n");
+                    return 0;
+                }
+                mode = pcie_b660_retrain(t, FALSE, shared);
+            }
+            mode = pcie_b660_result(t, mode, shared, level, L"staged");
+        }
+        if (mode != PCIE_GEN1_X4)
+            return mode;
+    }
+    return mode;
+}
+
+/* Undo only fields this pass tried to change. A write can take effect even
+ * when its immediate readback was 0xffff. Recover the port independently. */
+static UINT32 pcie_b660_restore(struct pcie_b660_trial *t)
+{
+    BOOLEAN targetOk = pcie_b660_target(t, t->ctl2Touched, t->portCtl2 & t->ctl2Touched);
+    BOOLEAN portOk = !t->portClockTouched ||
+                     pcie_b660_set_clock(0, t->rd, t->rf, t->portCap, PCIE_COMMON_CLOCK,
+                                         t->portCtl & PCIE_COMMON_CLOCK);
+    UINT32 mode = pcie_wait_link(t->rd, t->rf, t->gpuCap, t->portCap, 1, 1);
+    UINT32 gpuMask = (t->gpuClockTouched ? PCIE_COMMON_CLOCK : 0) |
+                     (t->gpuClockPmOff ? PCIE_CLOCK_PM_EN : 0);
+    BOOLEAN gpuOk = !gpuMask || (mode && pcie_b660_set_clock(gBus, gDev, gFn, t->gpuCap,
+                                                             gpuMask, t->gpuCtl & gpuMask));
+    if (gpuOk)
+        t->gpuClockPmOff = FALSE;
+    if (!targetOk || !portOk || !gpuOk || !mode || !pcie_b660_clocks_match(t, FALSE)) {
+        Print(L"[gen2] rollback unverified: LNKCTL2=%d port-clock=%d GPU-clock=%d link=%03x\n",
+              targetOk, portOk, gpuOk, mode);
+        return 0;
+    }
+    Print(L"[gen2] restored firmware clock and LNKCTL2 fields (readback=%04x)\n",
+          u40x_pci_r16(0, t->rd, t->rf, t->portCap + PCIE_LINK_CTL2));
+    if (t->portClockTouched || t->gpuClockTouched || mode != PCIE_GEN1_X4 || t->targetNeedsRetrain)
+        mode = pcie_b660_retrain(t, FALSE, FALSE);
+    t->ctl2Touched = 0;
+    t->portClockTouched = t->gpuClockTouched = FALSE;
+    return pcie_handoff_check(t->rd, t->rf, t->gpuCap, t->portCap, t->aer, 4, mode);
+}
+
+static UINT32 pcie_retry_b660_gen2(UINTN rd, UINTN rf, UINT32 gpuCap, UINT32 portCap,
+                                   UINT32 gpuVersion, PCIE_AER_CAPTURE *aer)
+{
+    struct pcie_b660_trial t = { .rd = rd, .rf = rf, .gpuCap = gpuCap, .portCap = portCap, .aer = aer };
+    UINT32 gpu, port, mode, portId, gpuId, subsystem;
+    BOOLEAN single, tryClock;
+    EFI_STATUS support;
+
+    portId = u40x_pci_rbdf(0, rd, rf, 0, 2);
+    if (portId != 0x7abc8086u)
+        return portId == 0xffffffffu ? 0 : PCIE_GEN1_X4;
+    mode = pcie_sample_link(rd, rf, gpuCap, portCap, TRUE, &port, &gpu);
+    if (!mode)
+        return 0;
+    if (mode != PCIE_GEN1_X4) {
+        mode = pcie_wait_link(rd, rf, gpuCap, portCap, 2, 4);
+        return pcie_handoff_check(rd, rf, gpuCap, portCap, aer, 4, mode);
+    }
+    gpuId = u40x_pci_rbdf(gBus, gDev, gFn, 0, 2);
+    subsystem = u40x_pci_rbdf(gBus, gDev, gFn, 0x2c, 2);
+    if (gpuId == 0xffffffffu || subsystem == 0xffffffffu)
+        return 0;
+    if (gpuId != 0x1e0910deu || subsystem != 0x371f1462u)
+        return PCIE_GEN1_X4;
+    support = pcie_gen2_support(gBus, gDev, gFn, gpuCap, gpuVersion, L"GPU after retrain", 0);
+    if (support != EFI_SUCCESS)
+        return support == EFI_DEVICE_ERROR ? 0 : PCIE_GEN1_X4;
+
+    t.portCtl2 = u40x_pci_r16(0, rd, rf, portCap + PCIE_LINK_CTL2);
+    if ((t.portCtl2 & ~PCIE_GEN2_DEEMPH_3_5DB) != 2)
+        return t.portCtl2 == 0xffff ? 0 : PCIE_GEN1_X4;
+    t.gpuCtl = u40x_pci_r16(gBus, gDev, gFn, gpuCap + PCIE_LINK_CTL);
+    t.portCtl = u40x_pci_r16(0, rd, rf, portCap + PCIE_LINK_CTL);
+    if (t.gpuCtl == 0xffff || t.portCtl == 0xffff || (t.portCtl & PCIE_LINK_DISABLE))
+        return 0;
+    single = pcie_b660_single_function(&t);
+    tryClock = single && (gpu & port & PCIE_SLOT_CLOCK) && !(t.gpuCtl & t.portCtl & PCIE_COMMON_CLOCK);
+    Print(L"[gen2] slot clock GPU=%d port=%d; LNKCTL GPU=%04x port=%04x; single=%d\n",
+          !!(gpu & PCIE_SLOT_CLOCK), !!(port & PCIE_SLOT_CLOCK), t.gpuCtl, t.portCtl, single);
+
+    mode = pcie_b660_profiles(&t, FALSE, single);
+    if (mode == 0x42)
+        return mode;
+    mode = pcie_b660_restore(&t);
+    if (mode == PCIE_GEN1_X4 && single && (t.gpuCtl & PCIE_CLOCK_PM_EN)) {
+        UINT32 cap = u40x_pci_rbdf(gBus, gDev, gFn, gpuCap + PCIE_LINK_CAP, 2);
+        if (cap != 0xffffffffu && (cap & PCIE_CLOCK_PM_CAP)) {
+            Print(L"[gen2] disabling endpoint Clock Power Management for fixed-target retrains\n");
+            t.gpuClockPmOff = TRUE; /* Restore even if the write's readback fails. */
+            if (!pcie_b660_set_clock(gBus, gDev, gFn, gpuCap, PCIE_CLOCK_PM_EN, 0))
+                return pcie_b660_restore(&t);
+            mode = pcie_b660_profiles(&t, FALSE, single);
+            if (mode == 0x42)
+                return mode;
+            mode = pcie_b660_restore(&t);
+        }
+    }
+    if (mode != PCIE_GEN1_X4 || !tryClock)
+        return mode;
+
+    Print(L"[gen2] configuring common clock for second set of trials\n");
+    if (!(t.gpuCtl & PCIE_COMMON_CLOCK)) {
+        t.gpuClockTouched = TRUE;
+        if (!pcie_b660_set_clock(gBus, gDev, gFn, gpuCap, PCIE_COMMON_CLOCK, PCIE_COMMON_CLOCK))
+            return pcie_b660_restore(&t);
+    }
+    if (!(t.portCtl & PCIE_COMMON_CLOCK)) {
+        t.portClockTouched = TRUE;
+        if (!pcie_b660_set_clock(0, rd, rf, portCap, PCIE_COMMON_CLOCK, PCIE_COMMON_CLOCK))
+            return pcie_b660_restore(&t);
+    }
+    mode = pcie_b660_profiles(&t, TRUE, TRUE);
+    if (mode == 0x42)
+        return mode;
+    return pcie_b660_restore(&t);
+}
+
+/* FALSE skips the final BAR0 dump when PCI config or the link is unavailable. */
+static BOOLEAN pcie_gen2_run(UINTN rd, UINTN rf, UINT32 gpuCap, UINT32 portCap,
+                             PCIE_AER_CAPTURE *aer, UINT32 *trainedMode)
+{
+    UINT32 gpuFlags, portFlags, portType, mode, width, target, gpuTarget = 0, readback;
+    EFI_STATUS support;
+
+    if (gpuCap + PCIE_LINK_STA > 0xfe || portCap + PCIE_LINK_CTL2 > 0xfe) {
+        Print(L"[gen2] link registers outside CF8 config space\n");
+        return FALSE;
+    }
+    gpuFlags = u40x_pci_r16(gBus, gDev, gFn, gpuCap + 2);
+    portFlags = u40x_pci_r16(0, rd, rf, portCap + 2);
+    if (gpuFlags == 0xffff || portFlags == 0xffff) {
+        Print(L"[gen2] PCIe capability unreadable\n");
+        return FALSE;
+    }
+    if ((gpuFlags & 0xf) >= 2 && gpuCap + PCIE_LINK_CAP2 > 0xfc) {
+        Print(L"[gen2] GPU LNKCAP2 outside CF8 config space\n");
+        return FALSE;
+    }
+    portType = (portFlags >> 4) & 0xf;
+    if (!(gpuFlags & 0xf) || (portFlags & 0xf) < 2 ||
+        (portType != 4 && portType != 6)) {
+        Print(L"[gen2] no speed-controllable downstream port (GPU=0x%x port=0x%x)\n",
+              gpuFlags, portFlags);
+        return TRUE;
+    }
+
+    mode = pcie_wait_link(rd, rf, gpuCap, portCap, 1, 1);
+    if (!mode)
+        return FALSE;
+    width = mode >> 4;
+    Print(L"[gen2] port=00:%02x.%x current Gen%d x%d\n",
+          (UINT32)rd, (UINT32)rf, mode & 0xf, width);
+    if ((mode & 0xf) >= 2) {
+        mode = pcie_wait_link(rd, rf, gpuCap, portCap, 2, width);
+        mode = pcie_handoff_check(rd, rf, gpuCap, portCap, aer, width, mode);
+        if (!mode)
+            return FALSE;
+        if ((mode & 0xf) >= 2 && (mode >> 4) >= width) {
+            *trainedMode = mode;
+            return TRUE;
+        }
+    }
+
+    support = pcie_gen2_support(0, rd, rf, portCap, portFlags & 0xf, L"port", 0);
+    if (support != EFI_SUCCESS) {
+        Print(L"[gen2] port does not advertise a usable 5 GT/s capability\n");
+        return support != EFI_DEVICE_ERROR;
+    }
+    support = pcie_gen2_support(gBus, gDev, gFn, gpuCap, gpuFlags & 0xf, L"GPU before", 0);
+    if (support == EFI_DEVICE_ERROR)
+        return FALSE;
+    /* Retain the existing endpoint preparation and flush the posted write. */
+    mmio_write32(XVE_LTSSM_OVR, 6);
+    readback = mmio_read32(XVE_LTSSM_OVR);
+    Print(L"[gen2] XVE readback=0x%08x\n", readback);
+    if (readback == 0xffffffffu)
+        return FALSE;
+    uefi_call_wrapper(BS->Stall, 1, 50000);
+    support = pcie_gen2_support(gBus, gDev, gFn, gpuCap, gpuFlags & 0xf, L"GPU after", 20);
+    if (support != EFI_SUCCESS) {
+        Print(L"[gen2] GPU does not advertise a usable 5 GT/s capability after preparation\n");
+        return support != EFI_DEVICE_ERROR;
+    }
+    pcie_diag_snapshot(L"before target speed change", rd, rf, gpuCap, portCap);
+    pcie_aer_snapshot(aer, rd, rf, portCap, L"before target speed change");
+
+    /* Match the Linux target-write order: endpoint, then downstream port. */
+    target = u40x_pci_r16(0, rd, rf, portCap + PCIE_LINK_CTL2);
+    if (target == 0xffff) {
+        Print(L"[gen2] port LNKCTL2 unavailable\n");
+        return FALSE;
+    }
+    /* Keep the CMP's existing target hint if the endpoint exposes TLS.
+     * Some endpoints hardwire this field. Only the port must accept it. */
+    if ((gpuFlags & 0xf) >= 2 && gpuCap + PCIE_LINK_CTL2 <= 0xfe) {
+        gpuTarget = u40x_pci_r16(gBus, gDev, gFn, gpuCap + PCIE_LINK_CTL2);
+        if (gpuTarget != 0xffff && (gpuTarget & 0xf))
+            gpuTarget = u40x_pci_w16(gBus, gDev, gFn, gpuCap + PCIE_LINK_CTL2,
+                                     (UINT16)((gpuTarget & 0xfff0) | 2));
+        if (gpuTarget == 0xffff) {
+            Print(L"[gen2] GPU unavailable while setting target speed\n");
+            return FALSE;
+        }
+    }
+    target = u40x_pci_w16(0, rd, rf, portCap + PCIE_LINK_CTL2,
+                          (UINT16)((target & 0xfff0) | 2));
+    if ((target & 0xf) != 2) {
+        Print(L"[gen2] port rejected Gen2 target: LNKCTL2=0x%04x\n", target);
+        return target != 0xffff;
+    }
+    mode = pcie_wait_link(rd, rf, gpuCap, portCap, 1, 1);
+    if (!mode)
+        return FALSE;
+    if ((mode & 0xf) < 2) {
+        if (!pcie_request_retrain(rd, rf, portCap))
+            return FALSE;
+        /* The Linux first-open path waits 100 ms before polling the GPU. */
+        if (EFI_ERROR(uefi_call_wrapper(BS->Stall, 1, 100000))) {
+            Print(L"[gen2] initial 100 ms retrain delay failed\n");
+            return FALSE;
+        }
+    }
+    mode = pcie_wait_link(rd, rf, gpuCap, portCap, 2, width);
+    if ((gpuFlags & 0xf) >= 2 && gpuCap + PCIE_LINK_CTL2 <= 0xfe)
+        Print(L"[gen2] TLS GPU=0x%04x port=0x%04x\n", gpuTarget, target);
+    mode = pcie_handoff_check(rd, rf, gpuCap, portCap, aer, width, mode);
+    if (mode == PCIE_GEN1_X4 && width == 4 && (gpuFlags & 0xf) >= 2 && portType == 4) {
+        pcie_aer_snapshot(aer, rd, rf, portCap, L"ordinary retrain");
+        mode = pcie_retry_b660_gen2(rd, rf, gpuCap, portCap, gpuFlags & 0xf, aer);
+    }
+    if (!mode)
+        return FALSE;
+    if ((mode & 0xf) >= 2 && (mode >> 4) >= width)
+        *trainedMode = mode;
+    else
+        Print(L"[gen2] negotiated Gen%d x%d; requested Gen2 x%d\n",
+              mode & 0xf, mode >> 4, width);
+    return TRUE;
+}
+
+static BOOLEAN pcie_gen2_attempt(UINTN rd, UINTN rf, UINT32 gpuCap, UINT32 portCap)
+{
+    PCIE_AER_CAPTURE aer = {0};
+    UINT32 trainedMode = 0;
+    BOOLEAN accessible;
+    Print(L"[gen2] EFI PCIe profile sweep v4\n");
+    pcie_diag_snapshot(L"entry", rd, rf, gpuCap, portCap);
+    pcie_aer_snapshot(&aer, rd, rf, portCap, L"entry");
+    accessible = pcie_gen2_run(rd, rf, gpuCap, portCap, &aer, &trainedMode);
+    if (accessible && trainedMode) {
+        Print(L"[gen2] TRAINED Gen%d x%d (GPU and port)\n", trainedMode & 0xf, trainedMode >> 4);
+    } else {
+        pcie_diag_snapshot(L"handoff", rd, rf, gpuCap, portCap);
+        pcie_aer_snapshot(&aer, rd, rf, portCap, L"handoff");
+    }
+    if (!accessible)
+        Print(L"[gen2] link or configuration unverified before OS handoff\n");
+    return accessible;
+}
+
 /* ===== v55 主entry（DIRECT_SEC2，40HX） ===== */
 EFI_STATUS EFIAPI
 efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
@@ -6779,7 +7493,7 @@ efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
      * no VBIOS FWSEC keeps the 10 GiB defaults — same fallback as before. */
     detect_fb_size();
 #ifdef VBIOS_DUMP
-    u40x_vbios_dump();          /* v65: after BAR enable; -> \50hx_vbios.bin */
+    u40x_vbios_dump(u40x_enc_found == 2 || !gRb ? 0 : gRb->SegmentNumber);
 #endif
 
     /* ---------- [3] BOOT0 芯片verify ---------- */
@@ -6794,11 +7508,11 @@ efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     /* ---------- [4] 快捷path：unlock / 直写可粘 ---------- */
     if (is_unlocked()) {
         Print(L"[50HX] already unlocked (SS0/SS1 exact) — skip injection\n");
-        goto done;
+        goto gen2;
     }
     if (direct_write_probe()) {
         Print(L"[50HX] direct MMIO probe succeeded — skip booter\n");
-        goto done;
+        goto gen2;
     }
 
     /* ---------- [5] GFW status + timeseed ---------- */
@@ -7008,22 +7722,16 @@ efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     mmio_write32(SEC2_ENGINE, 0x0);
     for (i = 0; i < 16; i++) mmio_read32(SEC2_ENGINE);
 
-    /* ---------- [10.5] v1.60: PCIe Gen2 (port of kernel patch 04) ----------
-     * The kernel patch runs this AFTER GSP sets its policy, inside the
-     * driver. Here it runs pre-OS instead, and the open question this run
-     * answers is whether a pre-OS trained Gen2 link survives the OS driver
-     * boot (the 40HX Windows tool needed per-logon Gen2 because their
-     * driver rewrote the policy within milliseconds). Sequence as proved
-     * on this host by patch 04: XVE override -> TLS=5GT/s on both ends ->
-     * one retrain pulse on the root port -> poll LNKSTA. Failure leaves
-     * the link at Gen1, which is harmless. */
+    /* Train the CMP's directly attached PCIe link before handing off. */
+gen2:
     if (disableGen2) {
         Print(L"[gen2] skipped by --no-gen2\n");
+    } else if (g_ryzenApu) {
+        Print(L"[gen2] Ryzen APU: skipping retrain (shared root port)\n");
     } else if (u40x_enc_found == 2) {
         UINTN d2, f2, rd = 0, rf = 0;
         UINT32 gpuCap = u40x_pcie_cap(gBus, gDev, gFn, 2);
         UINT32 rootCap = 0;
-        UINT32 v32;
         for (d2 = 0; d2 < 32 && !rootCap; d2++) {
             for (f2 = 0; f2 < 8; f2++) {
                 if (((u40x_pci_rbdf(0, d2, f2, 0x08, 2) >> 16) & 0xFFFFu)
@@ -7039,55 +7747,14 @@ efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
                 }
             }
         }
-        v32 = (gpuCap ? u40x_pci_r16(gBus, gDev, gFn, gpuCap + 0x12) : 0xFFFF);
-        Print(L"[gen2] gpuCap=0x%x rootCap=0x%x lncap=0x%08x lstat=0x%04x "
-              L"(cls=%d)\n",
-              gpuCap, rootCap,
-              (gpuCap ? u40x_pci_rbdf(gBus, gDev, gFn, gpuCap + 0x0C, 2) : 0),
-              v32 & 0xFFFF, v32 & 0xF);
         if (gpuCap && rootCap) {
-            UINT32 attempt;
-            /* issue #24: root port also serves the iGPU; retrain would
-             * relink it too and AGESA doesn't recover */
-            if (g_ryzenApu) {
-                Print(L"[gen2] Ryzen APU: skipping retrain (root port also "
-                      L"serves iGPU, OS-side Gen2 needed)\n");
-                goto done;
-            }
-            /* 1. XVE override — the only BAR0 write patch 04 makes */
-            mmio_write32(gBar0Base + 0x8872c, 6);
-            (void)mmio_read32(gBar0Base + 0x8872c);
-            BS->Stall(50000);
-            /* 2. LNKCTL2 TLS = 5GT/s on both ends (RMW, word) */
-            u40x_pci_w16(gBus, gDev, gFn, gpuCap + 0x30,
-                         (UINT16)((u40x_pci_r16(gBus, gDev, gFn, gpuCap + 0x30)
-                                   & 0xFFF0) | 2));
-            u40x_pci_w16(0, rd, rf, rootCap + 0x30,
-                         (UINT16)((u40x_pci_r16(0, rd, rf, rootCap + 0x30)
-                                   & 0xFFF0) | 2));
-            Print(L"[gen2] TLS set: gpu=0x%04x root=0x%04x\n",
-                  u40x_pci_r16(gBus, gDev, gFn, gpuCap + 0x30) & 0xFFFF,
-                  u40x_pci_r16(0, rd, rf, rootCap + 0x30) & 0xFFFF);
-            /* 3. retrain pulse on the root port (LNKCTL bit5, self-clear) */
-            u40x_pci_w16(0, rd, rf, rootCap + 0x10,
-                         (UINT16)(u40x_pci_r16(0, rd, rf, rootCap + 0x10)
-                                  | 0x20));
-            /* 4. poll LNKSTA up to 2 s for >= 5GT/s (cls >= 2) */
-            for (attempt = 0; attempt < 20; attempt++) {
-                BS->Stall(100000);
-                v32 = u40x_pci_r16(gBus, gDev, gFn, gpuCap + 0x12) & 0xFFFF;
-                if ((v32 & 0xF) >= 2) {
-                    Print(L"[gen2] *** TRAINED Gen%d (width %d) after %d00ms "
-                          L"***\n", v32 & 0xF, (v32 >> 4) & 0x3F, attempt + 1);
-                    break;
-                }
-            }
-            if (attempt >= 20)
-                Print(L"[gen2] still Gen%d after 2s (cls=%d width=%d) — "
-                      L"harmless, OS-side Gen2 needed\n",
-                      v32 & 0xF, v32 & 0xF, (v32 >> 4) & 0x3F);
+            if (!pcie_gen2_attempt(rd, rf, gpuCap, rootCap))
+                goto boot;
         } else {
-            Print(L"[gen2] capability not found — skipped\n");
+            Print(L"[gen2] capability not found (gpuCap=0x%x rootCap=0x%x) — skipped\n",
+                  gpuCap, rootCap);
+            if (!gpuCap)
+                goto boot;
         }
     } else {
         Print(L"[gen2] enc=%d (non-CF8) — skipped in v1.60\n",
@@ -7096,6 +7763,7 @@ efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 
 done:
     dump_regs(L"[v55 final]");
+boot:
     /* v71fix: 黑屏很久+driver掉根因 = return firmware → BDS 重跑 POST →
      * GPU 重新initialize/unlock 丢失。改用黑盒式链载（chainload_preloaded：
      * preload bootmgfw → LoadImage → StartImage → SFS fallback），
